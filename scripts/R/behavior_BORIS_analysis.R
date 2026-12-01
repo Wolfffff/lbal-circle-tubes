@@ -1,6 +1,6 @@
 # Load constants and utility functions
-source("scripts/R/constants.R")
-source("scripts/R/utils.R")
+source("constants.R")
+source("utils.R")
 
 # Install and load required packages
 install_if_missing(REQUIRED_PACKAGES)
@@ -8,7 +8,7 @@ invisible(lapply(REQUIRED_PACKAGES, library, character.only = TRUE))
 
 # Load data
 master_data <- load_master_data(BASE_DIR_MASTER_DATA)
-video_data <- create_video_df(master_data, "data/video_df.csv")$video_df
+video_data <- create_video_df(master_data, "../../data/video_df.csv")$video_df
 
 # Extract relevant data columns
 video_list <- video_data$videoname
@@ -37,8 +37,9 @@ measures <- c("motion_prop", "hth_bouts", "htb_bouts")
 # Loop over each measure to perform analysis and plotting
 for (measure in measures) {
   # Perform Linear Mixed Model (LMM) analysis using lmer
+  # Date is a fixed effect and nest side id is a random intercept effect
   lmm <- lmer(
-    as.formula(paste(measure, "~ contrast + (1 | date ) + (1 | nest_site_id)")),
+    as.formula(paste(measure, "~ contrast * date + (1 + contrast | nest_site_id)")),
     data = lmm_df
   )
 

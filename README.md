@@ -6,8 +6,9 @@ Two sweat bees are placed in a circle tube arena and filmed from above. Each bee
 on its thorax, one purple and one black. We measure how much each bee moves and how often the two
 meet head to head or head to body. This repo holds the *Lasioglossum baleicum* (LBAL, 2023)
 analysis, including the R stats and paper figures. The current tracking code for all species
-(baleicum, aurata, pura, zephyrus, oenotherae, melanderi) is on the
-[`comparative-pipeline`](../../tree/comparative-pipeline/comparative_pipeline) branch.
+(baleicum, aurata, pura, zephyrus, oenotherae, melanderi) is in
+[`comparative_pipeline/`](comparative_pipeline). To run it, see
+[`comparative_pipeline/RUNNING.md`](comparative_pipeline/RUNNING.md).
 
 ## Pipeline
 
@@ -27,7 +28,7 @@ label frames (SLEAP GUI) → train sleap-nn → inference → OC-SORT tracking �
 | Speed + interactions | Per-bee speed (mm/s), fraction of time moving, head-to-head / head-to-body bouts | Della CPU |
 | Stats | `scripts/R/` | Local |
 
-Steps 2–7 run as one Snakemake workflow (`comparative_pipeline/` on that branch).
+Steps 2–7 run as one Snakemake workflow (`comparative_pipeline/`, run with `./pipeline.sh`).
 
 ## Versions
 

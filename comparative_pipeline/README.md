@@ -10,19 +10,17 @@ video ─ sleap-nn pose + tracking ─ tag brightness ─ NAPS identity ─ smoo
 
 ## Run (Della)
 
+**How to run it, add videos or labeled frames, and rerun after a change: [RUNNING.md](RUNNING.md).**
+
 ```bash
-cd comparative_pipeline                      # on /scratch
-bash envs/setup.sh                           # pinned envs: .venv-sleap, .venv-naps, .venv-smk (needs uv)
-SMK=".venv-smk/bin/snakemake --profile profiles/della"   # SLURM account: profiles/della/config.yaml
-$SMK evaluate      # train v3, v3b, v4_convnext; held-out accuracy -> results/<model>/eval.tsv
-$SMK               # all videos of all datasets         -> results/v4_convnext/<dataset>/...
-$SMK identbench    # held-out identity test             -> results/v4_convnext/identbench/summary.tsv
-$SMK loso          # leave-one-species-out              -> results/<model>/loso.tsv
+./pipeline.sh setup      # once
+./pipeline.sh check      # what's configured, what's done, what will run
+./pipeline.sh run        # everything missing or out of date
 ```
 
 Datasets, video folders and every parameter are in `config/config.yaml`; corrected frames are in
-`labels/`. Videos run 4 per GPU job on Della's MIG slices (`batch:` in the config; ~80 GPU + ~25 CPU jobs
-for all 275 videos) and reruns only redo what's missing.
+`labels/`. Other targets: `./pipeline.sh run evaluate` (train + held-out accuracy),
+`identbench`, `trackbench`, `loso`.
 
 Per video, in `results/v4_convnext/<dataset>/`: `tracked/` (pose), `naps/` (identity), `filtered/`
 (`.slp` + `.analysis.h5` trajectories), `behavior/` (the files above + `summary.json`);

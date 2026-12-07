@@ -7,43 +7,59 @@ env:
   naps: .venv-naps/bin           # NAPS (Wolfffff/naps wolf-naps-colortag): naps-track, naps-color-decodes
 
 # ---------------------------------------------------------------- data
-# labels: corrected-frame .slp (video paths are re-pointed to `videos`)
-# videos: directories searched for the label videos; the first one is also what gets tracked
-# track: run the full pipeline on the videos in videos[0] (all .mp4s, or those listed in video_list)
-# video_list: optional file of video stems to track (one per line)
+# One entry per batch of videos (a species, or a recording season). RUNNING.md has recipes.
+#   videos:     folder(s) of .mp4s. Every .mp4 in them is tracked, unless video_list or metadata
+#               says otherwise. Labeled frames' videos are also looked up here.
+#   species:    written into behavior.tsv (a metadata sheet's `species` column overrides it)
+#   mm_per_px:  rig scale; speeds in mm/s and the "moving" threshold use it
+#   labels:     corrected frames (.slp from the SLEAP GUI) -> used by the NEXT model you train
+#   video_list: optional text file, one video name (no .mp4) per line: track only these
+#   metadata:   optional TSV, first column `video`; optional `species` and `track` (yes/no) columns,
+#               any other columns are copied into behavior.tsv. With a `track` column and no
+#               video_list, only track=yes videos are run.
+#   label_videos: optional extra folders that hold labeled videos you don't want tracked
+#   identity:   false = tracking only (both tags look the same)
+#   track:      false = training frames only
 datasets:
   base:          # L. baleicum, Japan 2023: the original base-model training set
+    species: Lasioglossum baleicum
     labels: labels/base.slp   # labeled_color_tag_frames_20_x_10_vids_03_to_80_minus_5.slp
-    videos:
-      - /scratch/gpfs/SKOCHER/mw0425/KL_SLEAP_LBAL/video_cropping/crop_output
-      - /scratch/gpfs/SKOCHER/mw0425/KL_SLEAP_LBAL/11_01_23_LBAL_color_test/SLEAP_train
+    videos: /scratch/gpfs/SKOCHER/mw0425/KL_SLEAP_LBAL/video_cropping/crop_output
+    label_videos: [/scratch/gpfs/SKOCHER/mw0425/KL_SLEAP_LBAL/11_01_23_LBAL_color_test/SLEAP_train]
     track: false
-  aurata:
+  aurata:        # 36 from 2023 + 12 from 2025
+    species: Augochlorella aurata
     labels: labels/aurata.slp
     videos: [/scratch/gpfs/SKOCHER/mw0425/comparative_behavior/aurata/input]
     mm_per_px: 0.0965   # 103.6 px/cm (Michelle, 2026-11-21)
   melanderi:
+    species: Nomia melanderi
     labels: labels/melanderi.slp
     videos: [/scratch/gpfs/SKOCHER/mw0425/KL_Walla_24/video_cropping/crop_output]
     mm_per_px: 0.1292   # 77.4 px/cm
     video_list: lists/melanderi.txt   # Walla Walla dir has 108 videos; 80 are melanderi
     identity: false   # purple + black craft-store paper: the 'black' reads mid-grey, separable in
                       # ~3 of 10 videos -> tracked without identity
-  pura:
+  pura:          # 14 from 2023 + 12 from 2025
+    species: Augochlorella pura
     labels: labels/pura.slp
     videos: [/scratch/gpfs/SKOCHER/mw0425/comparative_behavior/pura/input]
     mm_per_px: 0.0965   # 103.6 px/cm
   zephyrus:
+    species: Lasioglossum zephyrus
     labels: labels/zephyrus.slp
     videos: [/scratch/gpfs/SKOCHER/mw0425/comparative_behavior/zephyrus/input]
     mm_per_px: 0.0965   # 103.6 px/cm
   oenotherae:    # no corrected frames yet -> inference only
+    species: Lasioglossum oenotherae
+    # labels: labels/oenotherae.slp   # <- uncomment once the corrected frames are in labels/
     videos: [/scratch/gpfs/SKOCHER/mw0425/KL_SLEAP_LOEN/SLEAP_and_NAPS/input]
     mm_per_px: 0.1026   # 97.5 px/cm
   local_26:      # 2026 local recordings: a mix of A. aurata, A. pura, L. zephyrus (arena stickers;
                  # per-video species + bee IDs in metadata/local_26_videos.tsv) -> inference only
     videos: [/scratch/gpfs/SKOCHER/mw0425/KL_local_26/video_cropping/crop_output]
     video_list: lists/local_26.txt   # 49 of 64 crops; the other 15 show no arena
+    metadata: metadata/local_26_videos.tsv   # species (AAUR/APUR/LZEP) + stickers per video
     mm_per_px: 0.0965   # same rig as aurata/pura/zephyrus (103.6 px/cm)
 
 # Fixed train/val split shared by every model (so models are compared on the same frames)
@@ -82,7 +98,8 @@ models:
       init: scratch
       # (here models/v3b.centered_instance is a link to v3.centered_instance; a fresh clone trains it)
     args: *recipe
-  v4_convnext:   # ImageNet-pretrained ConvNeXt-Tiny for the pose stage; UNet centroid as v3b
+  v4_convnext: &v4   # ImageNet-pretrained ConvNeXt-Tiny for the pose stage; UNet centroid as v3b
+    # trained on: base, aurata, melanderi, pura, zephyrus (Nov 2026)
     # (a ConvNeXt centroid on whole frames trained ~20x slower: 908 vs 41-48 s/epoch)
     centroid:
       config: configs/base_centroid.json
@@ -94,6 +111,12 @@ models:
       args: --backbone convnext --backbone-size tiny
     args: *recipe
 
+  # New labeled frames? Add a new model with the same recipe; it trains on every dataset that has
+  # `labels:` (RUNNING.md, "New labeled frames"). Existing models are never retrained in place.
+  # v5: *v4
+
+# The model used for tracking. Results go to results/<infer_model>/, so switching models never
+# overwrites the old results.
 infer_model: v4_convnext  # held-out + leave-one-species-out best (results/v4_convnext/eval.tsv, loso.tsv)
 
 # Videos per SLURM job (the pipeline runs per-video rules inside each batch job)

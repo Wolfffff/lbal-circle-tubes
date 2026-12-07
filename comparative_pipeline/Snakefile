@@ -9,11 +9,10 @@
 #          --qc-->            results/<model>/<ds>/qc.tsv
 #   trackbench: same detections x several trackers, scored against per-frame tag color
 #
-# Run (from the repo root):
-#   .venv-smk/bin/snakemake --profile profiles/della -n          # dry run
-#   .venv-smk/bin/snakemake --profile profiles/della evaluate    # train + held-out eval
-#   .venv-smk/bin/snakemake --profile profiles/della trackbench  # compare trackers
-#   .venv-smk/bin/snakemake --profile profiles/della             # everything
+# Run through ./pipeline.sh (see RUNNING.md):
+#   ./pipeline.sh check     # what's configured, what's done, what will run
+#   ./pipeline.sh run       # everything that's missing or out of date
+# or directly: .venv-smk/bin/snakemake --profile profiles/della [-n] [evaluate|trackbench|identbench|loso]
 
 import os
 from pathlib import Path
@@ -53,14 +52,45 @@ def per_ds(key, ds):
     return d.get(ds, d["default"])
 
 
+def video_dirs(ds):
+    v = DS[ds]["videos"]
+    return [v] if isinstance(v, str) else list(v)
+
+
+def metadata(ds):
+    """Optional per-dataset video sheet (TSV with a `video` column; optional `species`, `track`)."""
+    f = DS[ds].get("metadata")
+    if not f:
+        return {}
+    rows = [l.rstrip("\n").split("\t") for l in open(f) if l.strip() and not l.startswith("#")]
+    head = rows[0]
+    return {r[0]: dict(zip(head, r + [""] * (len(head) - len(r)))) for r in rows[1:]}
+
+
 def videos(ds):
+    """Videos to track: video_list if given, else metadata rows with track=yes, else every .mp4
+    in the dataset's video folders."""
     if DS[ds].get("video_list"):
-        return [l.strip() for l in open(DS[ds]["video_list"]) if l.strip()]
-    return sorted(p.stem for p in Path(DS[ds]["videos"][0]).glob("*.mp4"))
+        return [l.strip() for l in open(DS[ds]["video_list"])
+                if l.strip() and not l.startswith("#")]
+    meta = metadata(ds)
+    if meta and "track" in next(iter(meta.values())):
+        return [v for v, r in meta.items() if r["track"].strip().lower() in ("yes", "y", "true", "1")]
+    return sorted({p.stem for d in video_dirs(ds) for p in Path(d).glob("*.mp4")})
+
+
+_VPATH = {}
 
 
 def video_path(w):
-    return str(Path(DS[w.ds]["videos"][0]) / f"{w.video}.mp4")
+    """First of the dataset's video folders that has <video>.mp4."""
+    key = (w.ds, w.video)
+    if key not in _VPATH:
+        dirs = video_dirs(w.ds)
+        hit = next((Path(d) / f"{w.video}.mp4" for d in dirs if (Path(d) / f"{w.video}.mp4").exists()),
+                   Path(dirs[0]) / f"{w.video}.mp4")
+        _VPATH[key] = str(hit)
+    return _VPATH[key]
 
 
 wildcard_constraints:
@@ -88,12 +118,39 @@ def final_path(ds, v, model=MODEL):
     return f"results/{model}/{ds}/tracked/{v}.slp"
 
 
-def _batches(kind, ds, vids, size, model=MODEL):
+def _mtime(p):
+    try:
+        return os.path.getmtime(p)
+    except OSError:
+        return None
+
+
+def _stale(out, *inputs):
+    """True if `out` is missing or older than any existing input."""
+    t = _mtime(out)
+    if t is None:
+        return True
+    return any((ti := _mtime(i)) is not None and ti > t for i in inputs)
+
+
+def model_ckpts(model):
+    return [f"models/{model}.{m}/best.ckpt" for m in MTYPES]
+
+
+def need_model(w):
+    """A model's checkpoints as inputs only if they don't exist yet. An existing model is never
+    retrained because its training data changed: new labeled frames -> new model name
+    (RUNNING.md). Keeps linked models (pipeline.sh link-models) read-only."""
+    return [c for c in model_ckpts(w.model) if not Path(c).exists()]
+
+
+def _batches(kind, ds, vids, size, model=MODEL, stamp=""):
     out = []
     for i in range(0, len(vids), size):
         members = vids[i:i + size]
-        # the id covers the members and what the batch makes, so a new final stage gets new batches
-        key = " ".join(members) + "|" + final_path(ds, members[0], model)
+        # the id covers the members, what the batch makes and the state of its inputs (`stamp`), so
+        # redoing the same videos after a retrain / `pipeline.sh redo` gets new batches
+        key = " ".join(members) + "|" + final_path(ds, members[0], model) + "|" + stamp
         bid = f"{kind}-{i // size:03d}-{hashlib.md5(key.encode()).hexdigest()[:6]}"
         f = Path(f"results/{model}/{ds}/batches/{bid}.txt")
         if not f.exists():
@@ -103,16 +160,28 @@ def _batches(kind, ds, vids, size, model=MODEL):
     return out
 
 
+def tracked_path(ds, v, model=MODEL):
+    return f"results/{model}/{ds}/tracked/{v}.slp"
+
+
 def gpu_batches(ds, model=MODEL):
-    todo = [v for v in videos(ds) if not Path(f"results/{model}/{ds}/tracked/{v}.slp").exists()]
-    return _batches("gpu", ds, todo, BATCH["gpu"], model)
+    # missing, or older than the model (retrained) -> track again
+    ck = model_ckpts(model)
+    todo = [v for v in videos(ds) if _stale(tracked_path(ds, v, model), *ck)]
+    stamp = ",".join(str(_mtime(c)) for c in ck)
+    return _batches("gpu", ds, todo, BATCH["gpu"], model, stamp)
 
 
 def cpu_batches(ds, model=MODEL):
     if not DS[ds].get("identity", True):
         return []
-    todo = [v for v in videos(ds) if not Path(final_path(ds, v, model)).exists()]
-    return _batches("cpu", ds, todo, BATCH["cpu"], model)
+    # missing, or older than its tracking, or its tracking is about to be redone -> identity +
+    # behavior again
+    ck = model_ckpts(model)
+    todo = [v for v in videos(ds) if _stale(final_path(ds, v, model), tracked_path(ds, v, model))
+            or _stale(tracked_path(ds, v, model), *ck)]
+    stamp = ",".join(str(_mtime(tracked_path(ds, v, model))) for v in todo)
+    return _batches("cpu", ds, todo, BATCH["cpu"], model, hashlib.md5(stamp.encode()).hexdigest())
 
 
 def batch_markers(ds, model=MODEL):
@@ -189,21 +258,23 @@ rule loso:
 rule repoint_labels:
     input: lambda w: DS[w.ds]["labels"]
     output: "data/labels/{ds}.slp"
-    params: dirs=lambda w: " ".join(DS[w.ds]["videos"])
+    params: dirs=lambda w: " ".join(video_dirs(w.ds) + DS[w.ds].get("label_videos", []))
     shell: "{PY} scripts/repoint_labels.py {input} {output} {params.dirs}"
 
 
 rule split_labels:
-    input: expand("data/labels/{ds}.slp", ds=LABELED)
+    # one dataset at a time (the split of a dataset only depends on its own frames and the seed),
+    # so adding a dataset's labels doesn't touch the others' split files
+    input: "data/labels/{ds}.slp"
     output:
-        expand("data/split/{ds}.{part}.slp", ds=LABELED, part=["train", "val"]),
+        train="data/split/{ds}.train.slp",
+        val="data/split/{ds}.val.slp",
     params:
-        inputs=" ".join(f"{d}=data/labels/{d}.slp" for d in LABELED),
-        val=" ".join(f"{d}={per_ds('val_fraction', d)}" for d in LABELED),
+        val=lambda w: per_ds("val_fraction", w.ds),
         seed=config["split"]["seed"],
     shell:
         "{PY} scripts/split_labels.py --out data/split --seed {params.seed} "
-        "--inputs {params.inputs} --val {params.val}"
+        "--inputs {wildcards.ds}={input} --val {wildcards.ds}={params.val}"
 
 
 # ------------------------------------------------------------------ training
@@ -236,8 +307,7 @@ rule train:
 
 rule eval_model:
     input:
-        c="models/{model}.centroid/best.ckpt",
-        i="models/{model}.centered_instance/best.ckpt",
+        need_model,
         val=expand("data/split/{ds}.val.slp", ds=LABELED),
     output: "results/{model}/eval.tsv"
     params:
@@ -263,8 +333,7 @@ PREDICT_ARGS = (f"--peak_threshold {PRED['peak_threshold']} -n {PRED['max_instan
 
 rule predict_track:
     input:
-        c="models/{model}.centroid/best.ckpt",
-        i="models/{model}.centered_instance/best.ckpt",
+        need_model,
         video=video_path,
     output: "results/{model}/{ds}/tracked/{video}.slp"
     params:
@@ -351,7 +420,16 @@ rule behavior:
 rule behavior_table:
     input: lambda w: batch_markers(w.ds, w.model)
     output: "results/{model}/{ds}/behavior.tsv"
-    shell: "{NPY} scripts/behavior_table.py --out {output} results/{wildcards.model}/{wildcards.ds}/behavior/*.summary.json"
+    params:
+        vids=lambda w: " ".join(videos(w.ds)),
+        species=lambda w: DS[w.ds].get("species", ""),
+        meta=lambda w: f"--metadata {DS[w.ds]['metadata']}" if DS[w.ds].get("metadata") else "",
+        scale=lambda w: DS[w.ds].get("mm_per_px", config["behavior"]["mm_per_px"]),
+    shell:
+        "{NPY} scripts/behavior_table.py --out {output} --dataset {wildcards.ds} "
+        "--species '{params.species}' {params.meta} --mm-per-px {params.scale} "
+        "--fps {config[behavior][fps]} --dir results/{wildcards.model}/{wildcards.ds}/behavior "
+        "--videos {params.vids}"
 
 
 def qc_inputs(w):
@@ -376,8 +454,7 @@ TB = config["trackbench"]
 
 rule trackbench_predict:
     input:
-        c="models/{model}.centroid/best.ckpt",
-        i="models/{model}.centered_instance/best.ckpt",
+        need_model,
         video=video_path,
     output: "results/{model}/trackbench/{tracker}/{ds}/{video}.slp"
     params: t=lambda w: TB["trackers"][w.tracker]

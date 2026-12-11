@@ -7,7 +7,9 @@ Here identity comes only from NAPS; per identity track and per smoothed node:
   1. instances without an identity are dropped (NAPS abstained)
   2. spikes: a point farther than --max-jump px from both its neighbours is removed
   3. gaps of <= --max-gap frames are linearly interpolated; longer gaps stay empty
-  4. NaN-aware running median over --window frames
+     (movement.filtering.interpolate_over_time)
+  4. NaN-aware running median over --window frames (movement.filtering.rolling_filter);
+     frames that were empty after step 3 stay empty
 
 Output: one instance per identity per frame, full skeleton (unsmoothed nodes keep their predicted
 positions), same track names (ArUcoTag#black / ArUcoTag#purple).
@@ -19,6 +21,8 @@ import argparse
 
 import numpy as np
 import sleap_io as sio
+from movement.filtering import interpolate_over_time, rolling_filter
+from movement.io import load_poses
 
 
 def despike(xy, max_jump):
@@ -37,36 +41,20 @@ def despike(xy, max_jump):
     return out, int(spike.sum())
 
 
-def interpolate(xy, max_gap):
-    out = xy.copy()
-    ok = np.isfinite(out).all(1)
-    if ok.sum() < 2:
-        return out, 0
-    idx = np.flatnonzero(ok)
-    filled = 0
-    for a, b in zip(idx[:-1], idx[1:]):
-        gap = b - a - 1
-        if 0 < gap <= max_gap:
-            t = np.arange(1, gap + 1) / (gap + 1)
-            out[a + 1 : b] = out[a] + t[:, None] * (out[b] - out[a])
-            filled += gap
-    return out, filled
-
-
-def running_median(xy, window):
-    if window <= 1:
-        return xy
-    h = window // 2
-    pad = np.pad(xy, ((h, h), (0, 0)), constant_values=np.nan)
-    stack = np.lib.stride_tricks.sliding_window_view(pad, window, axis=0)  # (T, 2, window)
-    with np.errstate(all="ignore"):
-        import warnings
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            med = np.nanmedian(stack, axis=2)
-    med[~np.isfinite(xy).all(1)] = np.nan  # never fill a missing point by smoothing
-    return med
+def smooth(xy, max_gap, window):
+    """Interpolate short gaps, then running median, with `movement`. xy: (T, nodes, 2)."""
+    pos = load_poses.from_numpy(xy.transpose(0, 2, 1)[..., None]).position  # time, space, keypoint, individual
+    pos = interpolate_over_time(pos, max_gap=max_gap)
+    filled = pos.values[:, :, :, 0].transpose(0, 2, 1)  # back to (T, nodes, 2)
+    n_filled = int((np.isfinite(filled).all(2) & ~np.isfinite(xy).all(2)).sum())
+    if window > 1:
+        # NaN-pad the ends so the first/last frames use a shorter window (movement reflects)
+        h = window // 2
+        pos = rolling_filter(pos.pad(time=h), window, statistic="median", min_periods=1)
+        pos = pos.isel(time=slice(h, -h))
+    out = pos.values[:, :, :, 0].transpose(0, 2, 1)
+    out[~np.isfinite(filled).all(2)] = np.nan  # never fill a missing point by smoothing
+    return out, n_filled
 
 
 def main():
@@ -118,12 +106,11 @@ def main():
     report = []
     for name, p in pts.items():
         raw = int(np.isfinite(p[:, k_nodes[0]]).all(1).sum())
-        sp = fi = 0
+        sp = 0
         for k in k_nodes:
-            xy, s = despike(p[:, k], a.max_jump)
-            xy, f = interpolate(xy, a.max_gap)
-            p[:, k] = running_median(xy, a.window)
-            sp, fi = sp + s, fi + f
+            p[:, k], s = despike(p[:, k], a.max_jump)
+            sp += s
+        p[:, k_nodes], fi = smooth(p[:, k_nodes], a.max_gap, a.window)
         out = int(np.isfinite(p[:, k_nodes[0]]).all(1).sum())
         report.append(f"{name}: {raw} -> {out} frames ({nodes[0]}); spikes {sp}, filled {fi}")
 
